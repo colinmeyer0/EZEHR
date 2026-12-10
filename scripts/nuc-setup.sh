@@ -13,8 +13,12 @@
 # organization's client certificate on the TLS connection, which a TLS-terminating proxy would end. So every caller
 # reaches Kestrel from 127.0.0.1. SQL Server listens on 127.0.0.1 only; `tailscale serve --tcp` passes tailnet port
 # 1433 to it, for the laptop's tools (demo reset, patient status, demo stage's lookup of Sam), and never the internet.
-# Needs: the .NET 11 SDK, docker, and HTTPS and Funnel enabled on the tailnet (the first funnel run prints a link
-# to turn it on).
+# The app runs as its own system user, ezehr, not as you: it's open to the internet, and your user can usually do
+# far more (sudo, docker, your keys and files). ezehr can read the app and its TLS key and write only /var/lib/ezehr
+# (ASP.NET's data protection keys, which sign the login cookies). So the checkout must be somewhere ezehr can read,
+# such as /opt/ezehr, not your home folder.
+# Needs: the .NET 11 SDK (installed system-wide, so ezehr can run it), docker, and HTTPS and Funnel enabled on the
+# tailnet (the first funnel run prints a link to turn it on).
 set -euo pipefail
 
 if [[ $EUID -ne 0 || -z "${SUDO_USER:-}" ]]; then
@@ -23,8 +27,10 @@ if [[ $EUID -ne 0 || -z "${SUDO_USER:-}" ]]; then
 fi
 cd "$(dirname "$0")/.."
 REPO_DIR=$(pwd)
-RUN_AS=$SUDO_USER
-RUN_AS_HOME=$(getent passwd "$RUN_AS" | cut -d: -f6)
+BUILD_AS=$SUDO_USER     # owns the checkout and builds it
+BUILD_AS_HOME=$(getent passwd "$BUILD_AS" | cut -d: -f6)
+SERVICE_USER=ezehr      # runs the app
+STATE_DIR=/var/lib/$SERVICE_USER
 CONFIG_DIR=/etc/ezehr
 CONTAINER=ezehr-sql
 # Dr. Rivera's Entra tenant: Riverside's clinicians sign in through it.
@@ -33,11 +39,26 @@ RIVERSIDE_TENANT_ID=fd4e23f3-7ba3-49f1-bdcd-3f3c55d42f0d
 for tool in tailscale docker curl; do
   command -v "$tool" >/dev/null || { echo "$tool isn't installed" >&2; exit 1; }
 done
-DOTNET="$RUN_AS_HOME/.dotnet/dotnet"
+DOTNET="$BUILD_AS_HOME/.dotnet/dotnet"
 [[ -x "$DOTNET" ]] || DOTNET=$(command -v dotnet || true)
-if [[ -z "$DOTNET" ]] || ! sudo -u "$RUN_AS" "$DOTNET" --list-sdks | grep -q '^11\.'; then
-  echo "the .NET 11 SDK isn't installed for $RUN_AS (looked in ~/.dotnet and PATH)" >&2
+if [[ -z "$DOTNET" ]] || ! sudo -u "$BUILD_AS" "$DOTNET" --list-sdks | grep -q '^11\.'; then
+  echo "the .NET 11 SDK isn't installed for $BUILD_AS (looked in ~/.dotnet and PATH)" >&2
   exit 1
+fi
+
+# --- The service's user. Its home is STATE_DIR, where ASP.NET keeps its data protection keys.
+if ! getent passwd "$SERVICE_USER" >/dev/null; then
+  useradd --system --user-group --home-dir "$STATE_DIR" --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+if ! sudo -u "$SERVICE_USER" "$DOTNET" --list-runtimes >/dev/null 2>&1; then
+  echo "$SERVICE_USER can't run $DOTNET; install .NET system-wide" >&2
+  exit 1
+fi
+# When it ran as $BUILD_AS, the keys were in that home. Copying them keeps everyone signed in across the change.
+if [[ ! -d "$STATE_DIR/.aspnet" && -d "$BUILD_AS_HOME/.aspnet/DataProtection-Keys" ]]; then
+  install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
+  cp -r "$BUILD_AS_HOME/.aspnet" "$STATE_DIR/"
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR/.aspnet"
 fi
 
 # The first DNSName in the status is this machine's own ("Self" comes before the peers).
@@ -54,7 +75,7 @@ mkdir -p "$CONFIG_DIR"
 if [[ ! -f "$CONFIG_DIR/tls.crt" ]] || [[ -n $(find "$CONFIG_DIR/tls.crt" -mtime +60) ]]; then
   tailscale cert --cert-file "$CONFIG_DIR/tls.crt" --key-file "$CONFIG_DIR/tls.key" "$DNS_NAME"
 fi
-chown root:"$RUN_AS" "$CONFIG_DIR/tls.crt" "$CONFIG_DIR/tls.key"
+chown root:"$SERVICE_USER" "$CONFIG_DIR/tls.crt" "$CONFIG_DIR/tls.key"
 chmod 644 "$CONFIG_DIR/tls.crt"
 chmod 640 "$CONFIG_DIR/tls.key"
 
@@ -113,8 +134,12 @@ EOF
 # Published next to the running copy first, so the site is only down for the swap and the app's start, and a failed
 # publish (set -e) leaves the old version serving.
 PUBLISH_DIR=$REPO_DIR/bin/nuc
-sudo -u "$RUN_AS" rm -rf "$PUBLISH_DIR.next" "$PUBLISH_DIR.old"
-sudo -u "$RUN_AS" "$DOTNET" publish EZEHR.csproj -c Release -o "$PUBLISH_DIR.next" -nologo -v q
+sudo -u "$BUILD_AS" rm -rf "$PUBLISH_DIR.next" "$PUBLISH_DIR.old"
+sudo -u "$BUILD_AS" "$DOTNET" publish EZEHR.csproj -c Release -o "$PUBLISH_DIR.next" -nologo -v q
+if ! sudo -u "$SERVICE_USER" test -r "$PUBLISH_DIR.next/EZEHR.dll"; then
+  echo "$SERVICE_USER can't read $PUBLISH_DIR; move the checkout out of your home folder, e.g. to /opt/ezehr" >&2
+  exit 1
+fi
 cat > /etc/systemd/system/ezehr.service <<EOF
 [Unit]
 Description=EZEHR ($REPO_DIR)
@@ -122,12 +147,38 @@ After=network-online.target tailscaled.service docker.service
 Wants=network-online.target
 
 [Service]
-User=$RUN_AS
+User=$SERVICE_USER
 WorkingDirectory=$PUBLISH_DIR
 ExecStart=$DOTNET $PUBLISH_DIR/EZEHR.dll
 EnvironmentFile=$CONFIG_DIR/ezehr.env
 Restart=always
 RestartSec=5
+# Open to the internet, so a bug gets as little as possible: it can write only $STATE_DIR, sees no home folders, and
+# has no privileges. No MemoryDenyWriteExecute: the .NET JIT needs memory it can write and then run.
+StateDirectory=$SERVICE_USER
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
@@ -162,8 +213,8 @@ fi
 sql "UPDATE organizations SET entra_tenant_id = '$RIVERSIDE_TENANT_ID' WHERE uri = 'urn:provider:riverside'" ezehr
 
 # --- For the laptop's tools: scripts/nuc.env reads the SQL password from .pki/nuc-sql-password.
-install -d -m 700 -o "$RUN_AS" .pki
-install -m 600 -o "$RUN_AS" /dev/null .pki/nuc-sql-password
+install -d -m 700 -o "$BUILD_AS" .pki
+install -m 600 -o "$BUILD_AS" /dev/null .pki/nuc-sql-password
 printf '%s' "$SQL_PASSWORD" > .pki/nuc-sql-password
 
 echo "EZEHR is up at https://$DNS_NAME"
