@@ -61,14 +61,16 @@ jobs:
           tags: tag:ezehr-ci
           ping: colin-nuc.tail51bf60.ts.net
 
-      # The NUC's host key is pinned, so the deploy key is only ever offered to the real NUC.
+      # The NUC's host key is pinned, so the deploy key is only ever offered to the real NUC. Port 2222, not 22:
+      # the NUC runs Tailscale SSH, which takes over port 22 on the tailnet and ignores the deploy key's forced
+      # command (it refuses this device outright); OpenSSH also listens on 2222, which Tailscale SSH leaves alone.
       - name: Deploy
         env:
           DEPLOY_KEY: ${{ secrets.NUC_DEPLOY_SSH_KEY }}
         run: |
           install -d -m 700 ~/.ssh
           (umask 077 && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/nuc-deploy)
-          echo "$NUC ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZu7eug5d4bDk0k/i8dCtfNZDTu+l+hIMtB7bfARJVy" \
+          echo "[$NUC]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZu7eug5d4bDk0k/i8dCtfNZDTu+l+hIMtB7bfARJVy" \
             > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/nuc-deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+          ssh -p 2222 -i ~/.ssh/nuc-deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             "$NUC_USER@$NUC" "$GITHUB_SHA"
