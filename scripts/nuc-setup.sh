@@ -5,8 +5,15 @@
 #
 #   sudo scripts/nuc-setup.sh
 #
-# Run it again after `git pull` to republish and restart; CI does both on every push to main (scripts/nuc-deploy.sh). It creates only what's missing: the TLS certificate, the
+# It runs as root and runs the checkout's code, so read what changed before running it. CI never runs it: every push to
+# main is deployed by scripts/nuc-deploy.sh, as the unprivileged ezehr-deploy user, which only publishes and restarts
+# the app. So run this again yourself when the setup itself changes (this script, the deploy scripts, the unit or the
+# app's settings); a deploy warns when that's due. It creates only what's missing: the users, the TLS certificate, the
 # secrets, the SQL Server container and the tailnet port for SQL.
+#
+# Users: ezehr-deploy owns the checkout and builds it (MSBuild runs the repo's code), and may run exactly one command as
+# root, `systemctl restart ezehr.service`. ezehr runs the app. Neither is in sudo or docker, so code from a commit
+# never runs as root or as you.
 #
 # Kestrel serves HTTPS itself, on 127.0.0.1:8443, with a `tailscale cert` certificate. `tailscale funnel --tcp 443`
 # passes raw TCP from the internet (and the tailnet) to it without decrypting, because the network door needs each
@@ -27,10 +34,11 @@ if [[ $EUID -ne 0 || -z "${SUDO_USER:-}" ]]; then
 fi
 cd "$(dirname "$0")/.."
 REPO_DIR=$(pwd)
-BUILD_AS=$SUDO_USER     # owns the checkout and builds it
-BUILD_AS_HOME=$(getent passwd "$BUILD_AS" | cut -d: -f6)
+BUILD_AS=ezehr-deploy   # owns the checkout and builds it; CI logs in as it
+BUILD_HOME=/var/lib/$BUILD_AS
 SERVICE_USER=ezehr      # runs the app
 STATE_DIR=/var/lib/$SERVICE_USER
+LIB=/usr/local/lib/ezehr   # root-owned copies of the deploy scripts, which the checkout can't change
 CONFIG_DIR=/etc/ezehr
 CONTAINER=ezehr-sql
 # Dr. Rivera's Entra tenant: Riverside's clinicians sign in through it.
@@ -39,26 +47,30 @@ RIVERSIDE_TENANT_ID=fd4e23f3-7ba3-49f1-bdcd-3f3c55d42f0d
 for tool in tailscale docker curl; do
   command -v "$tool" >/dev/null || { echo "$tool isn't installed" >&2; exit 1; }
 done
-DOTNET="$BUILD_AS_HOME/.dotnet/dotnet"
-[[ -x "$DOTNET" ]] || DOTNET=$(command -v dotnet || true)
-if [[ -z "$DOTNET" ]] || ! sudo -u "$BUILD_AS" "$DOTNET" --list-sdks | grep -q '^11\.'; then
-  echo "the .NET 11 SDK isn't installed for $BUILD_AS (looked in ~/.dotnet and PATH)" >&2
+DOTNET=$(command -v dotnet || true)
+if [[ -z "$DOTNET" ]]; then
+  echo "the .NET 11 SDK isn't installed system-wide" >&2
   exit 1
 fi
 
-# --- The service's user. Its home is STATE_DIR, where ASP.NET keeps its data protection keys.
+# --- The users. ezehr's home is STATE_DIR, where ASP.NET keeps its data protection keys. ezehr-deploy's holds its
+# NuGet cache and, root-owned, the deploy key; it needs a real shell for SSH to run the key's forced command.
 if ! getent passwd "$SERVICE_USER" >/dev/null; then
   useradd --system --user-group --home-dir "$STATE_DIR" --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+if ! getent passwd "$BUILD_AS" >/dev/null; then
+  useradd --system --user-group --home-dir "$BUILD_HOME" --no-create-home --shell /bin/bash "$BUILD_AS"
+fi
+install -d -m 750 -o "$BUILD_AS" -g "$BUILD_AS" "$BUILD_HOME"
+# The checkout is ezehr-deploy's, apart from .pki (yours: the SQL password for the laptop's tools).
+find "$REPO_DIR" -path "$REPO_DIR/.pki" -prune -o ! -user "$BUILD_AS" -exec chown -h "$BUILD_AS:$BUILD_AS" {} +
+if ! sudo -u "$BUILD_AS" -H "$DOTNET" --list-sdks | grep -q '^11\.'; then
+  echo "$BUILD_AS can't use the .NET 11 SDK at $DOTNET" >&2
+  exit 1
 fi
 if ! sudo -u "$SERVICE_USER" "$DOTNET" --list-runtimes >/dev/null 2>&1; then
   echo "$SERVICE_USER can't run $DOTNET; install .NET system-wide" >&2
   exit 1
-fi
-# When it ran as $BUILD_AS, the keys were in that home. Copying them keeps everyone signed in across the change.
-if [[ ! -d "$STATE_DIR/.aspnet" && -d "$BUILD_AS_HOME/.aspnet/DataProtection-Keys" ]]; then
-  install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
-  cp -r "$BUILD_AS_HOME/.aspnet" "$STATE_DIR/"
-  chown -R "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR/.aspnet"
 fi
 
 # The first DNSName in the status is this machine's own ("Self" comes before the peers).
@@ -71,13 +83,53 @@ PLATFORM_THUMBPRINT=$(json_value PlatformCertificateThumbprint)
 ENTRA_CLIENT_ID=$(json_value ClientId)
 mkdir -p "$CONFIG_DIR"
 
-# --- TLS certificate for the tailnet name (Let's Encrypt, 90 days). Renewed when it's over 60 days old.
-if [[ ! -f "$CONFIG_DIR/tls.crt" ]] || [[ -n $(find "$CONFIG_DIR/tls.crt" -mtime +60) ]]; then
-  tailscale cert --cert-file "$CONFIG_DIR/tls.crt" --key-file "$CONFIG_DIR/tls.key" "$DNS_NAME"
+# --- The deploy: root-owned copies of the scripts, the one root command ezehr-deploy may run, and CI's key.
+install -d -m 755 "$LIB"
+sed -e "s#@REPO_DIR@#$REPO_DIR#" -e "s#@DNS_NAME@#$DNS_NAME#" -e "s#@DOTNET@#$DOTNET#" scripts/nuc-deploy.sh \
+  > "$LIB/nuc-deploy.sh"
+chmod 755 "$LIB/nuc-deploy.sh"
+install -m 755 scripts/nuc-renew-cert.sh "$LIB/nuc-renew-cert.sh"
+sudoers=$(mktemp)
+printf '# EZEHR deploys (%s/nuc-deploy.sh, as %s) may restart the app, and do nothing else as root.\n%s ALL=(root) NOPASSWD: /usr/bin/systemctl restart ezehr.service\n' \
+  "$LIB" "$BUILD_AS" "$BUILD_AS" > "$sudoers"
+visudo -cqf "$sudoers"
+install -m 440 "$sudoers" /etc/sudoers.d/ezehr-deploy
+rm -f "$sudoers"
+# CI's public key, one line ("ssh-ed25519 AAAA... ezehr-ci"), put in place by hand; its private half is the
+# NUC_DEPLOY_SSH_KEY secret. Usable only from tailnet addresses, and only to run the deploy.
+install -d -m 755 -o root -g root "$BUILD_HOME/.ssh"
+if [[ -f "$CONFIG_DIR/ci-deploy.pub" ]]; then
+  printf 'from="100.64.0.0/10,fd7a:115c:a1e0::/48",command="%s/nuc-deploy.sh",restrict %s\n' "$LIB" \
+    "$(head -n1 "$CONFIG_DIR/ci-deploy.pub")" > "$BUILD_HOME/.ssh/authorized_keys"
+  chmod 644 "$BUILD_HOME/.ssh/authorized_keys"
+else
+  echo "no $CONFIG_DIR/ci-deploy.pub: CI can't deploy until it's there and this has run again" >&2
 fi
-chown root:"$SERVICE_USER" "$CONFIG_DIR/tls.crt" "$CONFIG_DIR/tls.key"
-chmod 644 "$CONFIG_DIR/tls.crt"
-chmod 640 "$CONFIG_DIR/tls.key"
+
+# --- TLS certificate for the tailnet name, renewed daily by ezehr-cert.timer once it's over 60 days old.
+"$LIB/nuc-renew-cert.sh"
+cat > /etc/systemd/system/ezehr-cert.service <<EOF
+[Unit]
+Description=Renew EZEHR's TLS certificate when it's over 60 days old
+
+[Service]
+Type=oneshot
+ExecStart=$LIB/nuc-renew-cert.sh
+EOF
+cat > /etc/systemd/system/ezehr-cert.timer <<EOF
+[Unit]
+Description=Check EZEHR's TLS certificate daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now ezehr-cert.timer >/dev/null 2>&1
 
 # --- Secrets, made once: the key that wraps every patient's data key, and the SQL password.
 if [[ ! -f "$CONFIG_DIR/secrets.env" ]]; then
@@ -135,9 +187,9 @@ EOF
 # publish (set -e) leaves the old version serving.
 PUBLISH_DIR=$REPO_DIR/bin/nuc
 sudo -u "$BUILD_AS" rm -rf "$PUBLISH_DIR.next" "$PUBLISH_DIR.old"
-sudo -u "$BUILD_AS" "$DOTNET" publish EZEHR.csproj -c Release -o "$PUBLISH_DIR.next" -nologo -v q
+sudo -u "$BUILD_AS" -H "$DOTNET" publish EZEHR.csproj -c Release -o "$PUBLISH_DIR.next" -nologo -v q
 if ! sudo -u "$SERVICE_USER" test -r "$PUBLISH_DIR.next/EZEHR.dll"; then
-  echo "$SERVICE_USER can't read $PUBLISH_DIR; move the checkout out of your home folder, e.g. to /opt/ezehr" >&2
+  echo "$SERVICE_USER can't read $PUBLISH_DIR; move the checkout out of any home folder, e.g. to /opt/ezehr" >&2
   exit 1
 fi
 cat > /etc/systemd/system/ezehr.service <<EOF
@@ -187,11 +239,11 @@ systemctl daemon-reload
 systemctl enable ezehr >/dev/null 2>&1
 systemctl stop ezehr
 if [[ -d "$PUBLISH_DIR" ]]; then
-  mv "$PUBLISH_DIR" "$PUBLISH_DIR.old"
+  sudo -u "$BUILD_AS" mv "$PUBLISH_DIR" "$PUBLISH_DIR.old"
 fi
-mv "$PUBLISH_DIR.next" "$PUBLISH_DIR"
+sudo -u "$BUILD_AS" mv "$PUBLISH_DIR.next" "$PUBLISH_DIR"
 systemctl start ezehr
-rm -rf "$PUBLISH_DIR.old"
+sudo -u "$BUILD_AS" rm -rf "$PUBLISH_DIR.old"
 
 # --- Internet (and tailnet) port 443 → Kestrel, as raw TCP so the client certificate reaches it. Not silenced:
 # the first run prints the link that enables Funnel, and waits for it.
@@ -213,9 +265,12 @@ fi
 sql "UPDATE organizations SET entra_tenant_id = '$RIVERSIDE_TENANT_ID' WHERE uri = 'urn:provider:riverside'" ezehr
 
 # --- For the laptop's tools: scripts/nuc.env reads the SQL password from .pki/nuc-sql-password.
-install -d -m 700 -o "$BUILD_AS" .pki
-install -m 600 -o "$BUILD_AS" /dev/null .pki/nuc-sql-password
+install -d -m 700 -o "$SUDO_USER" .pki
+install -m 600 -o "$SUDO_USER" /dev/null .pki/nuc-sql-password
 printf '%s' "$SQL_PASSWORD" > .pki/nuc-sql-password
+
+# --- What deploys compare against, to warn when this needs running again.
+sudo -u "$BUILD_AS" git -C "$REPO_DIR" rev-parse HEAD > "$LIB/setup-commit"
 
 echo "EZEHR is up at https://$DNS_NAME"
 echo "On the laptop: scp $(hostname):$REPO_DIR/.pki/nuc-sql-password .pki/  then  source scripts/nuc.env"

@@ -1,8 +1,9 @@
-# Builds and tests every push and pull request, and deploys main to the NUC (scripts/nuc-setup.sh).
+# Builds and tests every push and pull request, and deploys main to the NUC (scripts/nuc-deploy.sh).
 #
 # The deploy job joins the tailnet as a temporary tag:ezehr-ci device, signing in with GitHub's OIDC token (Tailscale
 # workload identity federation, so no Tailscale secret is stored here). It then SSHes to the NUC with a key whose
-# forced command is scripts/nuc-deploy.sh, passing the commit that was just tested. The NUC builds and publishes it.
+# forced command is the NUC's installed copy of scripts/nuc-deploy.sh, passing the commit that was just tested. The NUC
+# builds and publishes it, and restarts the app. Setup changes (scripts/nuc-setup.sh) are applied by hand, not here.
 
 name: Build and deploy to the NUC
 
@@ -50,7 +51,7 @@ jobs:
 
     env:
       NUC: colin-nuc.tail51bf60.ts.net
-      NUC_USER: colin-meyer
+      NUC_USER: ezehr-deploy   # owns the NUC's checkout; can't get root (see scripts/nuc-deploy.sh)
 
     steps:
       - name: Join the tailnet
